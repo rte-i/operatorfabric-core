@@ -23,6 +23,8 @@ describe('Resilience tests', function () {
     });
 
     beforeEach('Delete all cards', function () {
+        // A failed nginx test must not leave web-ui stopped for the following tests and specs
+        cy.exec('docker start web-ui', {failOnNonZeroExit: false});
         script.deleteAllCards();
     });
 
@@ -78,7 +80,9 @@ describe('Resilience tests', function () {
     }
 
     function checkLoadingSpinnerIsVisible() {
-        cy.get('#opfab-connecting-spinner');
+        // The stream error may only be raised by the EventSource heartbeat timeout (45s),
+        // then the spinner is displayed 10s later
+        cy.get('#opfab-connecting-spinner', {timeout: 90000});
     }
 
     function startNginx() {
