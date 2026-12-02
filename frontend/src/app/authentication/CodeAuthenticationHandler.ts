@@ -15,6 +15,8 @@ import {AuthenticatedUser} from './AuthModel';
 import {LoggerService} from '@ofServices/logs/LoggerService';
 import {ConfigService} from '@ofServices/config/ConfigService';
 
+const AUTHENTICATION_EXPIRED_RETRY_KEY = 'code_flow_authentication_expired_retry';
+
 export class CodeAuthenticationHandler extends AuthHandler {
     constructor(
         httpClient: HttpClient,
@@ -73,14 +75,50 @@ export class CodeAuthenticationHandler extends AuthHandler {
     }
 
     private async login() {
-        await this.oauthService.tryLogin().then(() => {
-            if (this.oauthService.hasValidAccessToken()) {
-                this.setUserAuthenticated();
-                this.updateAfterSilentRefresh();
-            } else {
-                this.oauthService.initCodeFlow();
-            }
-        });
+        try {
+            await this.oauthService.tryLogin();
+        } catch (error) {
+            this.handleLoginError(error);
+            return;
+        }
+        if (this.oauthService.hasValidAccessToken()) {
+            globalThis.sessionStorage.removeItem(AUTHENTICATION_EXPIRED_RETRY_KEY);
+            this.setUserAuthenticated();
+            this.updateAfterSilentRefresh();
+        } else {
+            this.oauthService.initCodeFlow();
+        }
+    }
+
+    // The auth server redirects back with an error (error / error_description query params) instead of a code.
+    // Keycloak >= 24 sends "error=temporarily_unavailable&error_description=authentication_expired" when the
+    // authentication session of this tab expired while the user logged in from another tab: the client is expected
+    // to restart the authentication, which succeeds silently thanks to the existing SSO session.
+    // Retry only once per tab (session storage) to never loop between the app and the auth server.
+    private handleLoginError(error: any) {
+        const params = new URLSearchParams(globalThis.location.search);
+        const errorDescription = params.get('error_description');
+        // tryLogin() keeps error / error_description in the URL: remove them so that a manual reload restarts a login
+        this.removeAuthServerErrorFromUrl();
+        if (
+            errorDescription === 'authentication_expired' &&
+            !globalThis.sessionStorage.getItem(AUTHENTICATION_EXPIRED_RETRY_KEY)
+        ) {
+            globalThis.sessionStorage.setItem(AUTHENTICATION_EXPIRED_RETRY_KEY, 'true');
+            LoggerService.info('Code flow: authentication session expired, restarting the login');
+            this.oauthService.initCodeFlow();
+            return;
+        }
+        LoggerService.error(
+            `Code flow login failed: ${params.get('error') ?? error?.type ?? 'unknown error'}` +
+                (errorDescription ? ` (${errorDescription})` : '')
+        );
+    }
+
+    private removeAuthServerErrorFromUrl() {
+        const url = new URL(globalThis.location.href);
+        ['error', 'error_description', 'error_uri', 'iss'].forEach((param) => url.searchParams.delete(param));
+        globalThis.history.replaceState(null, '', url.toString());
     }
 
     // hack to update token as silent refresh updates the token in background
